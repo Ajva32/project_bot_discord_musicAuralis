@@ -4,3 +4,7 @@ secret.env
 secrets.env
 error_push.txt
 __pycache__/
+.venv/
+__pycache__/
+*.pyc
+.env
