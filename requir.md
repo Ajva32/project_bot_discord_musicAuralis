@@ -22,7 +22,11 @@
 
 
 
+\-----Prender Bot-----
 
+cd /botDiscordAuralis/project\_bot\_discord\_musicAurali
 
+source .venv/Scripts/activates
 
+python main.py
 
