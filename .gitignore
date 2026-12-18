@@ -1,0 +1,6 @@
+.env/
+.venv/
+secret.env
+secrets.env
+error_push.txt
+__pycache__/
