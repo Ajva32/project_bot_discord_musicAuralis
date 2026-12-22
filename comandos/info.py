@@ -52,6 +52,11 @@ class Info(commands.Cog):
                     inline=False
                 )
 
+        embed.add_field(
+            name="🏆 Mencion honorifica",
+            value="Centrick",
+            inline=False
+        )
         # Enviamos la información a Discord
         await interaction.response.send_message(embed=embed)
 
