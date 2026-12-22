@@ -6,6 +6,7 @@
 import asyncio
 import logging
 import sys
+import re
 import discord
 import yt_dlp
 
@@ -41,6 +42,19 @@ FFMPEG_OPTIONS = {
     ),
     "options": "-vn"
 }
+
+
+def formatear_duracion(segundos, en_vivo=False):
+    if en_vivo:
+        return "En vivo"
+    if segundos is None or segundos < 0:
+        return "Duración no disponible"
+
+    minutos, segundos = divmod(int(segundos), 60)
+    horas, minutos = divmod(minutos, 60)
+    if horas:
+        return f"{horas}:{minutos:02d}:{segundos:02d}"
+    return f"{minutos}:{segundos:02d}"
 
 
 # ============================================================
@@ -124,11 +138,50 @@ def buscar_cancion(busqueda):
 
         return {
             "titulo": titulo,
+            "id": informacion.get("id"),
             "enlace": enlace or busqueda,
             "audio": audio,
+            "duracion": informacion.get("duration"),
+            "en_vivo": informacion.get("is_live", False),
             "acodec": informacion.get("acodec"),
             "vcodec": informacion.get("vcodec")
         }
+
+
+def obtener_mix(video_id):
+    """Obtiene solo metadatos. Cada pista se resuelve al llegar su turno."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id or ""):
+        return []
+    opciones = {
+        **YDL_OPTIONS,
+        "noplaylist": False,
+        "extract_flat": "in_playlist",
+        "playlistend": 25,
+        "socket_timeout": 10,
+        "retries": 1,
+        "extractor_retries": 1,
+        "ignoreerrors": True,
+    }
+    url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}&start_radio=1"
+    vistos = {video_id}
+    pistas = []
+    with yt_dlp.YoutubeDL(opciones) as ydl:
+        resultado = ydl.extract_info(url, download=False) or {}
+        for entrada in resultado.get("entries") or ():
+            if not entrada or entrada.get("live_status") in ("is_live", "is_upcoming"):
+                continue
+            clave = entrada.get("id")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", clave or "") or clave in vistos:
+                continue
+            vistos.add(clave)
+            pistas.append({
+                "id": clave,
+                "titulo": entrada.get("title") or "Canción de YouTube",
+                "enlace": f"https://www.youtube.com/watch?v={clave}",
+            })
+            if len(pistas) == 15:
+                break
+    return pistas
 
 
 # ============================================================
@@ -153,6 +206,13 @@ class Musica(commands.Cog):
 
         # Evitamos iniciar varias canciones simultáneamente
         self.bloqueos = {}
+        self.mixes = {}
+        self.solicitudes_dj = {}
+        self.conexiones = {}
+
+    def vigente(self, sid, sesion, mix=None):
+        return (self.sesiones.get(sid, 0) == sesion
+                and (mix is None or self.mixes.get(sid) is mix))
 
     # ========================================================
     # OBTENER COLA
@@ -183,6 +243,7 @@ class Musica(commands.Cog):
     def invalidar_sesion(self, servidor_id):
 
         # Impide que callbacks antiguos inicien otra canción
+        self.mixes.pop(servidor_id, None)
         self.sesiones[servidor_id] = (
             self.sesiones.get(servidor_id, 0) + 1
         )
@@ -292,9 +353,17 @@ class Musica(commands.Cog):
             cola = self.obtener_cola(servidor_id)
 
             # Recorremos las canciones pendientes
-            while cola:
-
-                cancion = cola.popleft()
+            while self.vigente(servidor_id, sesion):
+                mix = None
+                if cola:
+                    cancion = cola.popleft()
+                else:
+                    mix = self.mixes.get(servidor_id)
+                    if not mix or not mix["pistas"]:
+                        if mix and not mix["cargando"]:
+                            self.mixes.pop(servidor_id, None)
+                        break
+                    cancion = mix["pistas"].popleft()
 
                 try:
 
@@ -308,16 +377,13 @@ class Musica(commands.Cog):
                             cancion["enlace"]
                         )
 
-                    print(
-                        "🔎 Stream:",
-                        f"acodec={informacion.get('acodec')}",
-                        f"vcodec={informacion.get('vcodec')}",
-                        f"url={str(informacion.get('audio'))[:80]}..."
-                    )
-
-                    # Verificamos que no se haya detenido Auralis
-                    if self.sesiones.get(servidor_id, 0) != sesion:
+                    if not self.vigente(servidor_id, sesion):
                         return
+                    if mix is not None and self.mixes.get(servidor_id) is not mix:
+                        continue
+                    if mix is not None and cola:
+                        mix["pistas"].appendleft(cancion)
+                        continue
 
                     if not voz.is_connected():
                         return
@@ -385,6 +451,8 @@ class Musica(commands.Cog):
                     )
 
             # No quedan canciones
+            if not self.vigente(servidor_id, sesion):
+                return
             self.actuales.pop(servidor_id, None)
 
             print("📭 La cola de Auralis terminó.")
@@ -406,84 +474,107 @@ class Musica(commands.Cog):
         cancion: str
     ):
 
-        canal = await self.validar_voz(interaction)
+        await self.solicitar(interaction, cancion, False)
 
+    @app_commands.command(name="dj", description="Reproduce una canción y hasta 15 recomendaciones de YouTube")
+    @app_commands.describe(cancion="Nombre o enlace de la canción de referencia")
+    async def dj(self, interaction: discord.Interaction, cancion: str):
+        await self.solicitar(interaction, cancion, True)
+
+    async def solicitar(self, interaction, cancion, usar_dj):
+        canal = await self.validar_voz(interaction)
         if canal is None:
             return
-
+        sid = interaction.guild.id
+        sesion = self.sesiones.setdefault(sid, 0)
+        if usar_dj:
+            solicitud = object()
+            self.solicitudes_dj[sid] = solicitud
         await interaction.response.defer()
 
+        async def avisar(texto):
+            await interaction.followup.send(texto, allowed_mentions=discord.AllowedMentions.none())
+
         try:
-
-            # Buscamos la canción
-            informacion = await asyncio.to_thread(
-                buscar_cancion,
-                cancion
-            )
-
-            servidor_id = interaction.guild.id
-
-            # Conectamos Auralis
-            voz = await self.conectar_voz(
-                interaction,
-                canal
-            )
-
-            # Agregamos la canción a la cola
-            cola = self.obtener_cola(servidor_id)
-
-            cola.append(informacion)
-
-            print(f"📥 Agregada a la cola: {informacion['titulo']}")
-
-            sesion = self.sesiones.setdefault(
-                servidor_id,
-                0
-            )
-
-            reproduciendo = (
-                voz.is_playing() or voz.is_paused()
-            )
-
-            # Si no hay música, iniciamos la cola
-            if not reproduciendo:
-
-                await self.reproducir_siguiente(
-                    servidor_id,
-                    sesion
-                )
-
-            titulo = discord.utils.escape_markdown(
-                informacion["titulo"]
-            )
-
-            if reproduciendo:
-
-                mensaje = "📥 Canción agregada a la cola."
-
-            elif voz.is_playing():
-
-                mensaje = "🎵 Reproducción iniciada."
-
-            else:
-
-                mensaje = (
-                    "❌ No pude iniciar el audio. "
-                    "Revisa la consola."
-                )
-
-            await interaction.followup.send(
-                f"{mensaje}\n**{titulo}**",
-                allowed_mentions=discord.AllowedMentions.none()
-            )
-
+            info = await asyncio.to_thread(buscar_cancion, cancion)
+            if usar_dj and info["en_vivo"]:
+                return await avisar("Elige una canción grabada para iniciar el DJ.")
+            async with self.conexiones.setdefault(sid, asyncio.Lock()):
+                if not self.vigente(sid, sesion) or (usar_dj and self.solicitudes_dj.get(sid) is not solicitud):
+                    return await avisar("Solicitud cancelada. La sesión cambió.")
+                voz = interaction.guild.voice_client
+                if (getattr(interaction.user.voice, "channel", None) != canal
+                        or (voz and voz.channel != canal)):
+                    return await avisar("El canal de voz cambió. Vuelve a intentarlo.")
+                voz = await self.conectar_voz(interaction, canal)
+                if not self.vigente(sid, sesion) or (usar_dj and self.solicitudes_dj.get(sid) is not solicitud):
+                    return await avisar("Solicitud cancelada.")
+                cola = self.obtener_cola(sid)
+                ocupado = voz.is_playing() or voz.is_paused() or bool(cola) or self.obtener_bloqueo(sid).locked()
+                if ocupado:
+                    info.pop("audio", None)
+                if usar_dj:
+                    mix = {"titulo": info["titulo"], "pistas": deque(), "cargando": True}
+                    self.mixes[sid] = mix
+                cola.append(info)
+            if not ocupado:
+                await self.reproducir_siguiente(sid, sesion)
+            if not self.vigente(sid, sesion):
+                return await avisar("Solicitud cancelada.")
+            if not ocupado and not voz.is_playing() and not voz.is_paused():
+                if usar_dj and self.mixes.get(sid) is mix:
+                    self.mixes.pop(sid)
+                return await avisar("No pude iniciar el audio. Comprueba FFmpeg y la conexión de voz.")
+        except ValueError as error:
+            return await avisar(str(error)[:300])
         except Exception:
+            logging.exception("Error al preparar la solicitud")
+            return await avisar("No pude preparar la canción. Prueba con otro enlace de YouTube.")
 
-            logging.exception("Error en /play")
+        titulo = discord.utils.escape_markdown(info["titulo"])
+        duracion = formatear_duracion(info["duracion"], info["en_vivo"])
+        estado = "📥 Canción agregada a la cola." if ocupado else "🎵 Reproducción iniciada."
+        mensaje = f"{estado}\n**{titulo}** · ⏱️ {duracion}"
+        if not usar_dj:
+            return await avisar(mensaje)
 
-            await interaction.followup.send(
-                "❌ Ocurrió un error al preparar la canción."
-            )
+        try:
+            await avisar(mensaje + "\n🎧 Buscando el mix de YouTube…")
+            pistas = await asyncio.wait_for(asyncio.to_thread(obtener_mix, info["id"]), timeout=45)
+        except Exception:
+            logging.exception("No se pudo cargar el mix de YouTube")
+            pistas = []
+        if not self.vigente(sid, sesion, mix):
+            return
+        if not pistas or not voz.is_connected():
+            self.mixes.pop(sid)
+            return await avisar("No pude cargar el mix. Puedes intentar /dj con otra canción.")
+        mix["pistas"].extend(pistas)
+        mix["cargando"] = False
+        await avisar(f"🎧 Mix listo · {len(pistas)} recomendaciones. /play tiene prioridad. Usa /djoff para terminar el mix.")
+        await self.reproducir_siguiente(sid, sesion)
+
+    @app_commands.command(name="djoff", description="Quita las recomendaciones sin interrumpir la canción actual")
+    async def djoff(self, interaction: discord.Interaction):
+        if await self.validar_voz(interaction) is None:
+            return
+        self.solicitudes_dj.pop(interaction.guild.id, None)
+        mix = self.mixes.pop(interaction.guild.id, None)
+        await interaction.response.send_message(
+            "🎧 DJ desactivado. Se conservan los pedidos manuales." if mix else "No hay un mix activo."
+        )
+
+    @app_commands.command(name="djinfo", description="Muestra la referencia y las recomendaciones pendientes")
+    @app_commands.guild_only()
+    async def djinfo(self, interaction: discord.Interaction):
+        mix = self.mixes.get(interaction.guild.id)
+        if not mix:
+            return await interaction.response.send_message("No hay un mix activo.")
+        estado = "Buscando recomendaciones…" if mix["cargando"] else f"Recomendaciones pendientes: {len(mix['pistas'])}"
+        await interaction.response.send_message(
+            f"🎧 **{discord.utils.escape_markdown(mix['titulo'])}** · {estado}",
+            allowed_mentions=discord.AllowedMentions.none()
+        )
 
     # ========================================================
     # COMANDO /PAUSE
@@ -595,7 +686,10 @@ class Musica(commands.Cog):
 
             return
 
-        cola = self.obtener_cola(interaction.guild.id)
+        cola = list(self.obtener_cola(interaction.guild.id))
+        mix = self.mixes.get(interaction.guild.id)
+        if mix:
+            cola.extend(mix["pistas"])
 
         if not cola:
 
@@ -605,7 +699,7 @@ class Musica(commands.Cog):
 
             return
 
-        canciones = list(cola)[:10]
+        canciones = cola[:10]
 
         mensaje = "\n".join(
             f"{numero}. "
@@ -633,6 +727,8 @@ class Musica(commands.Cog):
 
         cola = self.obtener_cola(interaction.guild.id)
 
+        self.mixes.pop(interaction.guild.id, None)
+        self.solicitudes_dj.pop(interaction.guild.id, None)
         cola.clear()
 
         await interaction.response.send_message(
@@ -798,6 +894,9 @@ class Musica(commands.Cog):
             servidor_id = interaction.guild.id
 
             # Cancelamos la sesión musical anterior
+            if voz.is_playing() or voz.is_paused() or servidor_id in self.mixes:
+                await interaction.followup.send("Detén la música antes de probar el audio.")
+                return
             self.invalidar_sesion(servidor_id)
 
             # Vaciamos la cola para realizar la prueba
@@ -816,7 +915,9 @@ class Musica(commands.Cog):
 
             voz.play(
                 audio,
-                after=lambda e: print("FIN TESTAUDIO:", e)
+                after=lambda e, version=self.sesiones[servidor_id]: asyncio.run_coroutine_threadsafe(
+                    self.reproducir_siguiente(servidor_id, version), self.bot.loop
+                )
             )
 
             # Mostramos información de diagnóstico
